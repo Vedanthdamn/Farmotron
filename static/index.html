@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Farmotron</title>
+<style>
+  :root {
+    --bg: #0f1410;
+    --panel: #161d17;
+    --panel-border: #263226;
+    --text: #e8f0e6;
+    --muted: #8ea88c;
+    --accent: #63c65a;
+    --tile-empty: #263226;
+    --tile-border: #33422f;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f4f8f2;
+      --panel: #ffffff;
+      --panel-border: #dbe6d6;
+      --text: #1c261b;
+      --muted: #56705a;
+      --accent: #2f8f28;
+      --tile-empty: #e9efe4;
+      --tile-border: #cfdcc8;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    padding: 20px;
+  }
+  h1 { margin: 0 0 4px; font-size: 22px; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 16px; }
+  .toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; flex-wrap: wrap; }
+  button {
+    background: var(--accent); color: #06210a; border: none; border-radius: 8px;
+    padding: 8px 16px; font-weight: 600; cursor: pointer; font-size: 13px;
+  }
+  button.secondary { background: var(--panel); color: var(--text); border: 1px solid var(--panel-border); }
+  .status { font-size: 13px; color: var(--muted); }
+  .status b { color: var(--text); }
+  .grid-layout { display: grid; grid-template-columns: 1.1fr 1fr; gap: 16px; align-items: start; }
+  @media (max-width: 980px) { .grid-layout { grid-template-columns: 1fr; } }
+  .panel {
+    background: var(--panel); border: 1px solid var(--panel-border); border-radius: 12px;
+    padding: 14px 16px; margin-bottom: 16px;
+  }
+  .panel h2 { font-size: 14px; margin: 0 0 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--panel-border); }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
+  .agents { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; }
+  .agent-card { background: var(--panel); border: 1px solid var(--panel-border); border-radius: 12px; padding: 12px; }
+  .agent-card .name { font-weight: 700; display: flex; align-items: center; margin-bottom: 4px; }
+  .agent-card .money { font-size: 20px; font-weight: 700; margin-bottom: 8px; }
+  .agent-card .meta { color: var(--muted); font-size: 11px; margin-bottom: 8px; }
+  .tile-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 3px; margin-bottom: 8px; }
+  .tile {
+    aspect-ratio: 1; border-radius: 4px; background: var(--tile-empty); border: 1px solid var(--tile-border);
+    position: relative;
+  }
+  .tile.ready { box-shadow: 0 0 0 2px var(--accent) inset; }
+  .inv { font-size: 11px; color: var(--muted); line-height: 1.5; }
+  #log { max-height: 340px; overflow-y: auto; font-size: 12px; }
+  #log div { padding: 4px 0; border-bottom: 1px dashed var(--panel-border); }
+  #log .day { color: var(--muted); margin-right: 6px; }
+  canvas { width: 100%; height: 220px; display: block; }
+  .legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px; color: var(--muted); margin-top: 6px; }
+  .legend span { display: flex; align-items: center; }
+</style>
+</head>
+<body>
+  <h1>🌱 Farmotron</h1>
+  <div class="sub">Multiple local LLM agents farm a shared economy. Same species, different strategy — see who ends up richest.</div>
+
+  <div class="toolbar">
+    <button id="playBtn">▶ Play</button>
+    <button id="stepBtn" class="secondary">⏭ Step 1 Day</button>
+    <span class="status">Day <b id="dayNum">1</b> · Weather: <b id="weather">-</b> · <span id="turnStatus"></span></span>
+  </div>
+
+  <div class="grid-layout">
+    <div>
+      <div class="panel">
+        <h2>Leaderboard</h2>
+        <table id="leaderboard"><thead>
+          <tr><th>#</th><th>Agent</th><th>Model</th><th>Money</th><th>Turns</th><th>Parse fails</th></tr>
+        </thead><tbody></tbody></table>
+      </div>
+      <div class="panel">
+        <h2>Money over time</h2>
+        <canvas id="chart" width="600" height="220"></canvas>
+        <div class="legend" id="legend"></div>
+      </div>
+      <div class="panel">
+        <h2>Market prices</h2>
+        <table id="market"><thead><tr><th>Crop</th><th>Price</th></tr></thead><tbody></tbody></table>
+      </div>
+    </div>
+    <div>
+      <div class="panel">
+        <h2>Farms</h2>
+        <div class="agents" id="agents"></div>
+      </div>
+      <div class="panel">
+        <h2>Activity log</h2>
+        <div id="log"></div>
+      </div>
+    </div>
+  </div>
+
+<script>
+const CROP_COLORS = {
+  carrot: "#f2a65e", wheat: "#e8d16f", corn: "#f7d154", tomato: "#e05d5d", pumpkin: "#ff8c1a"
+};
+
+let playing = false;
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  return r.json();
+}
+
+function fmtMoney(v) { return "$" + Number(v).toFixed(2); }
+
+async function refreshState() {
+  const state = await api("/api/state");
+  document.getElementById("dayNum").textContent = state.day;
+  document.getElementById("weather").textContent = state.weather;
+  document.getElementById("turnStatus").textContent = state.current_turn ? `${state.current_turn} is thinking…` : "";
+  playing = state.playing;
+  document.getElementById("playBtn").textContent = playing ? "⏸ Pause" : "▶ Play";
+
+  const ranked = [...state.agents].sort((a, b) => b.money - a.money);
+  const lbBody = document.querySelector("#leaderboard tbody");
+  lbBody.innerHTML = ranked.map((a, i) => `
+    <tr>
+      <td>${i + 1}</td>
+      <td><span class="swatch" style="background:${a.color}"></span>${a.name}</td>
+      <td>${a.model}</td>
+      <td>${fmtMoney(a.money)}</td>
+      <td>${a.turns_taken}</td>
+      <td>${a.parse_failures}</td>
+    </tr>`).join("");
+
+  const marketBody = document.querySelector("#market tbody");
+  marketBody.innerHTML = Object.entries(state.market).map(([crop, price]) => `
+    <tr><td><span class="swatch" style="background:${CROP_COLORS[crop] || '#888'}"></span>${crop}</td><td>${fmtMoney(price)}</td></tr>
+  `).join("");
+
+  const agentsDiv = document.getElementById("agents");
+  agentsDiv.innerHTML = state.agents.map(a => `
+    <div class="agent-card">
+      <div class="name"><span class="swatch" style="background:${a.color}"></span>${a.name}</div>
+      <div class="money">${fmtMoney(a.money)}</div>
+      <div class="meta">${a.model}</div>
+      <div class="tile-grid">
+        ${a.grid.map(t => {
+          const bg = t.crop ? CROP_COLORS[t.crop] : null;
+          const opacity = t.crop ? Math.max(0.35, t.health / 100) : 1;
+          const style = bg ? `background:${bg};opacity:${opacity}` : "";
+          return `<div class="tile ${t.ready ? 'ready' : ''}" style="${style}" title="${t.crop ? t.crop + ' · health ' + t.health + ' · ' + t.days_grown + '/' + t.grow_days + ' days' + (t.ready ? ' · READY' : '') : 'empty'}"></div>`;
+        }).join("")}
+      </div>
+      <div class="inv">${Object.entries(a.inventory).map(([c, q]) => `${c}: ${q}`).join(" · ") || "no inventory"}</div>
+    </div>
+  `).join("");
+}
+
+let historyCache = {};
+async function refreshHistory() {
+  historyCache = await api("/api/history");
+  drawChart();
+}
+
+function drawChart() {
+  const canvas = document.getElementById("chart");
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const names = Object.keys(historyCache);
+  if (names.length === 0) return;
+  let maxMoney = 10, maxDay = 1;
+  names.forEach(n => historyCache[n].forEach(([d, m]) => { maxMoney = Math.max(maxMoney, m); maxDay = Math.max(maxDay, d); }));
+
+  const pad = 30;
+  const xScale = d => pad + (d - 1) / Math.max(1, maxDay - 1) * (w - pad * 1.5);
+  const yScale = m => h - pad - (m / maxMoney) * (h - pad * 1.5);
+
+  ctx.strokeStyle = "#8ea88c55";
+  ctx.beginPath(); ctx.moveTo(pad, 5); ctx.lineTo(pad, h - pad); ctx.lineTo(w - 5, h - pad); ctx.stroke();
+
+  const colors = {};
+  document.querySelectorAll("#leaderboard tbody tr").forEach(() => {});
+  const legendEl = document.getElementById("legend");
+  const swatchMap = {};
+  document.querySelectorAll(".agent-card .name").forEach(() => {});
+
+  fetch("/api/state").then(r => r.json()).then(state => {
+    state.agents.forEach(a => { colors[a.name] = a.color; });
+    legendEl.innerHTML = state.agents.map(a => `<span><span class="swatch" style="background:${a.color}"></span>${a.name}</span>`).join("");
+
+    names.forEach(name => {
+      const pts = historyCache[name];
+      if (!pts.length) return;
+      ctx.strokeStyle = colors[name] || "#888";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      pts.forEach(([d, m], i) => {
+        const x = xScale(d), y = yScale(m);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    });
+  });
+}
+
+async function refreshLog() {
+  const log = await api("/api/log?limit=80");
+  document.getElementById("log").innerHTML = log.map(e => `
+    <div><span class="day">D${e.day}</span>${e.agent ? `<b>${e.agent}</b>: ` : ""}${e.text}</div>
+  `).join("");
+}
+
+document.getElementById("playBtn").onclick = async () => {
+  await api("/api/control", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: playing ? "pause" : "play" }) });
+  refreshState();
+};
+document.getElementById("stepBtn").onclick = async () => {
+  await api("/api/control", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "step" }) });
+};
+
+async function tick() {
+  try { await Promise.all([refreshState(), refreshHistory(), refreshLog()]); }
+  catch (e) { console.error(e); }
+}
+tick();
+setInterval(tick, 1500);
+</script>
+</body>
+</html>
