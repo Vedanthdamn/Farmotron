@@ -29,7 +29,22 @@ class GameEngine:
         self.log = deque(maxlen=MAX_LOG)
         self._thread = None
         self._stop = threading.Event()
+
+        llm_models = [a.model for a in self.agents if a.model]
+        self.available_models = sorted(set(llm_models))
+        self.active_model = llm_models[0] if llm_models else None
+
         self._record_history()
+
+    def set_active_model(self, model_name: str) -> bool:
+        with self.lock:
+            if model_name not in self.available_models:
+                return False
+            if model_name == self.active_model:
+                return True
+            self.active_model = model_name
+        self._add_log(f"Switched the active model to {model_name}. Other models are sitting this out.")
+        return True
 
     # ---------- control ----------
 
@@ -87,9 +102,14 @@ class GameEngine:
                 agent.farm.apply_weather_auto_water(weather)
         self._add_log(f"Day {self.day}: weather is {weather}.")
 
-        # Batch turns by model so Ollama isn't constantly swapping models in/out of RAM.
+        # Only the active model takes a turn each round (plus any scripted, LLM-free
+        # agents, which are free) so just one Ollama model ever needs to be loaded.
+        with self.lock:
+            active_model = self.active_model
         keyed = sorted(self.agents, key=lambda a: (a.model is None, a.model or ""))
         for model, group in groupby(keyed, key=lambda a: a.model):
+            if model is not None and model != active_model:
+                continue
             for agent in group:
                 self._take_turn(agent)
 
@@ -233,6 +253,8 @@ class GameEngine:
                 "current_turn": self.current_turn,
                 "market": self.market.snapshot(),
                 "agents": [a.to_dict() for a in self.agents],
+                "active_model": self.active_model,
+                "available_models": self.available_models,
             }
 
     def history_snapshot(self):

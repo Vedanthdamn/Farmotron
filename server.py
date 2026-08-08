@@ -15,7 +15,8 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 class ControlRequest(BaseModel):
-    action: str  # "play" | "pause" | "step"
+    action: str  # "play" | "pause" | "step" | "set_active"
+    value: str | None = None
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -46,9 +47,12 @@ def control(req: ControlRequest):
         engine.pause()
     elif req.action == "step":
         engine.step()
+    elif req.action == "set_active":
+        if not req.value or not engine.set_active_model(req.value):
+            return {"ok": False, "error": "unknown model"}
     else:
         return {"ok": False, "error": "unknown action"}
-    return {"ok": True, "playing": engine.playing}
+    return {"ok": True, "playing": engine.playing, "active_model": engine.active_model}
 
 
 if __name__ == "__main__":
