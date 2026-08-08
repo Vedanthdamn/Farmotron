@@ -38,11 +38,14 @@
   h1 { margin: 0 0 4px; font-size: 22px; }
   .sub { color: var(--muted); font-size: 13px; margin-bottom: 16px; }
   .toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; flex-wrap: wrap; }
-  button {
+  button, select {
     background: var(--accent); color: #06210a; border: none; border-radius: 8px;
     padding: 8px 16px; font-weight: 600; cursor: pointer; font-size: 13px;
   }
-  button.secondary { background: var(--panel); color: var(--text); border: 1px solid var(--panel-border); }
+  button.secondary, select {
+    background: var(--panel); color: var(--text); border: 1px solid var(--panel-border);
+  }
+  .model-picker { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
   .status { font-size: 13px; color: var(--muted); }
   .status b { color: var(--text); }
   .grid-layout { display: grid; grid-template-columns: 1.1fr 1fr; gap: 16px; align-items: start; }
@@ -73,11 +76,15 @@
 </head>
 <body>
   <h1>🌱 Farmotron</h1>
-  <div class="sub">Local LLM agents farm a shared world economy. Same rules, different model — see who ends up richest.</div>
+  <div class="sub">Local LLM agents farm a shared world economy. Run one model at a time and see who ends up richest.</div>
 
   <div class="toolbar">
     <button id="playBtn">▶ Play</button>
     <button id="stepBtn" class="secondary">⏭ Step 1 Day</button>
+    <div class="model-picker">
+      Active model:
+      <select id="modelSelect"></select>
+    </div>
     <span class="status">Day <b id="dayNum">1</b> · Weather: <b id="weather">-</b> · <span id="turnStatus"></span></span>
   </div>
 
@@ -117,6 +124,8 @@ const CROP_COLORS = {
 };
 
 let playing = false;
+let activeModel = null;
+let modelSelectDirty = false; // true while the user has the dropdown open/mid-choice
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -150,9 +159,28 @@ const world = (() => {
   ];
 
   const MARKET = { x: SIZE / 2 - 70, y: SIZE / 2 - 60, w: 140, h: 110 };
-  const MARKET_STAND = { x: SIZE / 2, y: MARKET.y + MARKET.h + 34 };
+  const MARKET_STAND = { x: SIZE / 2, y: MARKET.y + MARKET.h + 40 };
 
-  const restSpot = (origin) => ({ x: origin.x + FIELD_W / 2, y: origin.y + FIELD_H + 30 });
+  const restSpot = (origin) => ({ x: origin.x + FIELD_W / 2, y: origin.y + FIELD_H + 34 });
+
+  // Fixed, hand-placed decoration so the world never looks the same twice on
+  // reload without needing per-frame randomness (which would jitter).
+  const PROPS = [
+    { x: SIZE / 2 - 210, y: 60, type: "bush" }, { x: SIZE / 2 + 195, y: 55, type: "bush" },
+    { x: SIZE / 2 - 235, y: 130, type: "flower" }, { x: SIZE / 2 + 225, y: 140, type: "flower" },
+    { x: 30, y: SIZE / 2 - 60, type: "rock" }, { x: SIZE - 34, y: SIZE / 2 - 40, type: "rock" },
+    { x: 34, y: SIZE / 2 + 70, type: "bush" }, { x: SIZE - 40, y: SIZE / 2 + 90, type: "flower" },
+    { x: SIZE / 2 - 200, y: SIZE - 70, type: "flower" }, { x: SIZE / 2 + 190, y: SIZE - 65, type: "bush" },
+    { x: SIZE / 2 - 40, y: 34, type: "rock" }, { x: SIZE / 2 + 30, y: SIZE - 32, type: "rock" },
+  ];
+
+  // Deterministic rain/dust particle seeds — positions only, motion is a pure
+  // function of elapsed time so nothing needs to be mutated per frame.
+  const PARTICLES = Array.from({ length: 90 }, (_, i) => ({
+    seedX: (i * 137.5) % SIZE,
+    seedY: (i * 97.3) % SIZE,
+    speed: 0.25 + (i % 5) * 0.05,
+  }));
 
   // per-agent index -> { phase, phaseStart, floats: [] }
   const anims = [];
@@ -198,63 +226,139 @@ const world = (() => {
   function easeInOut(t) { return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2; }
   function lerp(a, b, t) { return a + (b - a) * t; }
 
+  function isActive(agent) {
+    return !latestState || agent.model === "scripted-random" || agent.model === latestState.active_model;
+  }
+
   function villagerPos(i, now) {
     const origin = ORIGINS[i % ORIGINS.length];
     const rest = restSpot(origin);
     const anim = ensureAnim(i);
+    const agent = latestState.agents[i];
+    if (!isActive(agent)) return { x: rest.x, y: rest.y, moving: false };
+
     const bob = Math.sin(now / 260 + i) * 2.5;
 
     if (anim.phase === "toMarket") {
       const t = Math.min(1, (now - anim.phaseStart) / 700);
       if (t >= 1) { anim.phase = "atMarket"; anim.phaseStart = now; }
       const e = easeInOut(t);
-      return { x: lerp(rest.x, MARKET_STAND.x, e), y: lerp(rest.y, MARKET_STAND.y, e) - bob };
+      return { x: lerp(rest.x, MARKET_STAND.x, e), y: lerp(rest.y, MARKET_STAND.y, e) - bob, moving: true };
     }
     if (anim.phase === "atMarket") {
       if (now - anim.phaseStart > 450) { anim.phase = "toHome"; anim.phaseStart = now; }
-      return { x: MARKET_STAND.x, y: MARKET_STAND.y - bob };
+      return { x: MARKET_STAND.x, y: MARKET_STAND.y - bob, moving: false };
     }
     if (anim.phase === "toHome") {
       const t = Math.min(1, (now - anim.phaseStart) / 700);
       if (t >= 1) { anim.phase = "idle"; anim.phaseStart = now; }
       const e = easeInOut(t);
-      return { x: lerp(MARKET_STAND.x, rest.x, e), y: lerp(MARKET_STAND.y, rest.y, e) - bob };
+      return { x: lerp(MARKET_STAND.x, rest.x, e), y: lerp(MARKET_STAND.y, rest.y, e) - bob, moving: true };
     }
     let hopY = 0;
     if (now - anim.hop < 260) {
       const t = (now - anim.hop) / 260;
       hopY = Math.sin(t * Math.PI) * 6;
     }
-    return { x: rest.x, y: rest.y - bob - hopY };
+    return { x: rest.x, y: rest.y - bob - hopY, moving: false };
   }
 
-  function drawGrass() {
+  function drawGrass(now) {
     const step = 40;
     for (let y = 0; y < SIZE; y += step) {
       for (let x = 0; x < SIZE; x += step) {
         const alt = ((x / step + y / step) % 2) === 0;
         ctx.fillStyle = alt ? "#5fae4c" : "#4c9a3f";
         ctx.fillRect(x, y, step, step);
+        // a couple of static grass tufts per tile, deterministic by position
+        const tuftSeed = (x * 13 + y * 7) % 5;
+        if (tuftSeed < 2) {
+          ctx.fillStyle = alt ? "#4c9a3f" : "#5fae4c";
+          ctx.fillRect(x + 8 + tuftSeed * 6, y + 20, 2, 6);
+          ctx.fillRect(x + 20 - tuftSeed * 4, y + 10, 2, 5);
+        }
       }
     }
+  }
+
+  function drawPaths() {
+    const w = 30;
+    ctx.fillStyle = "#c9a876";
+    ctx.fillRect(SIZE / 2 - w / 2, 0, w, SIZE);
+    ctx.fillRect(0, SIZE / 2 - w / 2, SIZE, w);
+    ctx.fillStyle = "#b8956a";
+    ctx.fillRect(SIZE / 2 - w / 2, 0, 4, SIZE);
+    ctx.fillRect(SIZE / 2 + w / 2 - 4, 0, 4, SIZE);
+    ctx.fillRect(0, SIZE / 2 - w / 2, SIZE, 4);
+    ctx.fillRect(0, SIZE / 2 + w / 2 - 4, SIZE, 4);
+  }
+
+  function drawProps() {
+    PROPS.forEach((p) => {
+      if (p.type === "bush") {
+        ctx.fillStyle = "#2f6e2a";
+        ctx.fillRect(p.x - 7, p.y - 6, 14, 10);
+        ctx.fillStyle = "#3f8a38";
+        ctx.fillRect(p.x - 5, p.y - 9, 10, 6);
+      } else if (p.type === "flower") {
+        ctx.fillStyle = "#3f8a38";
+        ctx.fillRect(p.x - 1, p.y - 4, 2, 8);
+        const colors = ["#f75f5f", "#f7d154", "#efeff2"];
+        ctx.fillStyle = colors[Math.abs(Math.round(p.x)) % colors.length];
+        ctx.fillRect(p.x - 3, p.y - 8, 6, 6);
+      } else {
+        ctx.fillStyle = "#7a7a72";
+        ctx.fillRect(p.x - 6, p.y - 4, 12, 8);
+        ctx.fillStyle = "#5f5f58";
+        ctx.fillRect(p.x - 6, p.y, 12, 4);
+      }
+    });
   }
 
   function drawHouse(x, y) {
     // x,y = top-center of the house
     const w = 46, bodyH = 26, roofH = 16;
     const left = x - w / 2;
-    ctx.fillStyle = "#8b3a2b";
+    ctx.fillStyle = "rgba(0,0,0,0.18)";
+    ctx.beginPath();
+    ctx.ellipse(x, y + roofH + bodyH + 4, w / 2 + 2, 5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = "#6e2c20";
     ctx.fillRect(left - 4, y, w + 8, roofH);
+    ctx.fillStyle = "#8b3a2b";
+    ctx.fillRect(left - 4, y, w + 8, roofH - 5);
+    ctx.fillStyle = "#3f1a12";
+    ctx.fillRect(left - 4, y + roofH - 3, w + 8, 3);
+    ctx.fillStyle = "#a04a35";
+    ctx.fillRect(left + w - 2, y - 8, 6, 10);
+
     ctx.fillStyle = "#c98a4b";
     ctx.fillRect(left, y + roofH, w, bodyH);
+    ctx.fillStyle = "#b3763c";
+    ctx.fillRect(left, y + roofH + bodyH - 5, w, 5);
+    ctx.strokeStyle = "#2a1608";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(left, y + roofH, w, bodyH);
+
     ctx.fillStyle = "#4a2c17";
     ctx.fillRect(x - 5, y + roofH + bodyH - 16, 10, 16);
+    ctx.fillStyle = "#f5d97a";
+    ctx.fillRect(x + 2, y + roofH + bodyH - 9, 1, 2);
+
     ctx.fillStyle = "#bfe8ff";
     ctx.fillRect(left + 6, y + roofH + 5, 8, 8);
     ctx.fillRect(left + w - 14, y + roofH + 5, 8, 8);
     ctx.strokeStyle = "#2a1608";
-    ctx.lineWidth = 1;
-    ctx.strokeRect(left, y + roofH, w, bodyH);
+    ctx.strokeRect(left + 6, y + roofH + 5, 8, 8);
+    ctx.strokeRect(left + w - 14, y + roofH + 5, 8, 8);
+
+    ctx.fillStyle = "#5b8f3f";
+    ctx.fillRect(left + 4, y + roofH + bodyH, w - 8, 4);
+    ["#f75f5f", "#f7d154", "#f2f2f2"].forEach((c, k) => {
+      ctx.fillStyle = c;
+      ctx.fillRect(left + 8 + k * 12, y + roofH + bodyH - 2, 3, 3);
+    });
   }
 
   function drawCropCell(x, y, tile, now) {
@@ -264,26 +368,65 @@ const world = (() => {
     ctx.strokeRect(x, y, TILE - 2, TILE - 2);
     if (!tile.crop) return;
 
-    const ratio = tile.grow_days ? Math.min(1, tile.days_grown / tile.grow_days) : 1;
-    const size = 6 + ratio * 12;
     const cx = x + (TILE - 2) / 2, cy = y + (TILE - 2) / 2;
-    ctx.fillStyle = CROP_COLORS[tile.crop] || "#8bc34a";
-    ctx.fillRect(cx - size / 2, cy - size / 2, size, size);
+    const base = TILE - 2;
+    const ratio = tile.grow_days ? Math.min(1, tile.days_grown / tile.grow_days) : 1;
+    const color = CROP_COLORS[tile.crop] || "#8bc34a";
+
+    ctx.fillStyle = "#3a5f26";
+    ctx.fillRect(cx - 1, cy - base * 0.32, 2, base * 0.32);
+
+    if (ratio < 0.34) {
+      ctx.fillStyle = color;
+      ctx.fillRect(cx - 2, cy - base * 0.3, 4, 4);
+    } else if (ratio < 0.75) {
+      ctx.fillStyle = color;
+      ctx.fillRect(cx - 5, cy - base * 0.3, 6, 6);
+      ctx.fillRect(cx, cy - base * 0.22, 5, 5);
+      ctx.fillRect(cx - 4, cy - base * 0.15, 5, 5);
+    } else {
+      ctx.fillStyle = color;
+      ctx.fillRect(cx - 6, cy - base * 0.34, 7, 7);
+      ctx.fillRect(cx + 1, cy - base * 0.26, 6, 6);
+      ctx.fillRect(cx - 5, cy - base * 0.16, 6, 6);
+      ctx.fillRect(cx + 1, cy - base * 0.1, 5, 5);
+      ctx.fillStyle = "#fff2b0";
+      ctx.fillRect(cx - 1, cy - base * 0.28, 3, 3);
+    }
     ctx.strokeStyle = "#22331a";
-    ctx.strokeRect(cx - size / 2, cy - size / 2, size, size);
+    ctx.lineWidth = 1;
 
     if (tile.ready) {
       const pulse = 0.5 + 0.5 * Math.sin(now / 180);
       ctx.strokeStyle = `rgba(255, 230, 90, ${0.5 + pulse * 0.5})`;
       ctx.lineWidth = 2;
       ctx.strokeRect(x - 1, y - 1, TILE, TILE);
+      ctx.fillStyle = `rgba(255, 230, 90, ${0.7 + pulse * 0.3})`;
+      ctx.font = "bold 10px monospace";
+      ctx.textAlign = "center";
+      ctx.fillText("!", cx, y - 3);
       ctx.lineWidth = 1;
     }
   }
 
   function drawField(i, agent, now) {
     const origin = ORIGINS[i % ORIGINS.length];
+    const active = isActive(agent);
     drawHouse(origin.x + FIELD_W / 2, origin.y - 46);
+
+    // fence border with a gate gap facing the rest spot
+    ctx.fillStyle = "#c9a876";
+    const postGap = 12;
+    for (let px = origin.x - 6; px <= origin.x + FIELD_W + 6; px += postGap) {
+      ctx.fillRect(px, origin.y - 6, 3, 6);
+      if (px < origin.x + FIELD_W / 2 - 10 || px > origin.x + FIELD_W / 2 + 10) {
+        ctx.fillRect(px, origin.y + FIELD_H, 3, 6);
+      }
+    }
+    for (let py = origin.y - 6; py <= origin.y + FIELD_H + 6; py += postGap) {
+      ctx.fillRect(origin.x - 6, py, 3, 6);
+      ctx.fillRect(origin.x + FIELD_W + 3, py, 3, 6);
+    }
 
     ctx.fillStyle = "#3f2717";
     ctx.fillRect(origin.x - 3, origin.y - 3, FIELD_W + 6, FIELD_H + 6);
@@ -293,27 +436,46 @@ const world = (() => {
       drawCropCell(cx, cy, tile, now);
     });
 
+    if (!active) {
+      ctx.fillStyle = "rgba(10, 14, 10, 0.45)";
+      ctx.fillRect(origin.x - 3, origin.y - 3, FIELD_W + 6, FIELD_H + 6);
+    }
+
     ctx.font = "bold 13px monospace";
     ctx.textAlign = "center";
     const labelY = origin.y - 52;
-    const label = `${agent.name} · $${Math.round(agent.money)}`;
+    const label = `${agent.name} · $${Math.round(agent.money)}${active ? "" : " (resting)"}`;
     ctx.lineWidth = 3;
     ctx.strokeStyle = "rgba(0,0,0,0.6)";
     ctx.strokeText(label, origin.x + FIELD_W / 2, labelY);
-    ctx.fillStyle = agent.color;
+    ctx.fillStyle = active ? agent.color : "#8ea88c";
     ctx.fillText(label, origin.x + FIELD_W / 2, labelY);
   }
 
   function drawMarket(prices) {
     const { x, y, w, h } = MARKET;
+    ctx.fillStyle = "rgba(0,0,0,0.18)";
+    ctx.beginPath();
+    ctx.ellipse(x + w / 2, y + h + 4, w / 2, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
     ctx.fillStyle = "#8b5a2b";
     ctx.fillRect(x, y + h * 0.4, w, h * 0.6);
     ctx.strokeStyle = "#4a2c17";
     ctx.strokeRect(x, y + h * 0.4, w, h * 0.6);
+    ctx.fillStyle = "#6e3f1c";
+    ctx.fillRect(x - 6, y + h * 0.9, 10, h * 0.14);
+    ctx.fillRect(x + w - 4, y + h * 0.9, 10, h * 0.14);
+
     for (let sx = x; sx < x + w; sx += 16) {
       ctx.fillStyle = ((sx - x) / 16) % 2 === 0 ? "#d94f4f" : "#f2f2f2";
       ctx.fillRect(sx, y, 16, h * 0.4);
     }
+    for (let sx = x; sx < x + w; sx += 16) {
+      ctx.fillStyle = ((sx - x) / 16) % 2 === 0 ? "#d94f4f" : "#f2f2f2";
+      ctx.fillRect(sx + 2, y + h * 0.4, 12, 4);
+    }
+
     ctx.fillStyle = "#f5e6c8";
     ctx.fillRect(x + w / 2 - 46, y + h * 0.4 + 8, 92, 40);
     ctx.strokeStyle = "#8b5a2b";
@@ -329,18 +491,27 @@ const world = (() => {
     ctx.fillText(cheapest3, x + w / 2, y + h * 0.4 + 36);
   }
 
-  function drawVillager(x, y, color) {
+  function drawVillager(x, y, color, moving, now, active) {
+    ctx.globalAlpha = active ? 1 : 0.4;
     ctx.fillStyle = "rgba(0,0,0,0.25)";
     ctx.beginPath();
     ctx.ellipse(x, y + 16, 9, 3, 0, 0, Math.PI * 2);
     ctx.fill();
 
+    const stride = moving ? Math.sin(now / 90) * 3 : 0;
     ctx.fillStyle = "#2e2e2e";
-    ctx.fillRect(x - 6, y + 4, 5, 12);
-    ctx.fillRect(x + 1, y + 4, 5, 12);
+    ctx.fillRect(x - 6, y + 4 + stride, 5, 12);
+    ctx.fillRect(x + 1, y + 4 - stride, 5, 12);
+
+    const swing = moving ? Math.sin(now / 90) * 2 : 0;
+    ctx.fillStyle = shade(color, -20);
+    ctx.fillRect(x - 10, y - 8 + swing, 3, 10);
+    ctx.fillRect(x + 7, y - 8 - swing, 3, 10);
 
     ctx.fillStyle = color;
     ctx.fillRect(x - 8, y - 12, 16, 18);
+    ctx.fillStyle = shade(color, -15);
+    ctx.fillRect(x - 8, y + 1, 16, 5);
     ctx.strokeStyle = "#111";
     ctx.strokeRect(x - 8, y - 12, 16, 18);
 
@@ -350,11 +521,28 @@ const world = (() => {
     ctx.strokeRect(x - 6, y - 24, 12, 12);
 
     ctx.fillStyle = "#3a2a1a";
-    ctx.fillRect(x - 7, y - 26, 14, 5);
+    ctx.fillRect(x - 7, y - 26, 14, 6);
+    ctx.fillRect(x - 7, y - 22, 3, 4);
+    ctx.fillRect(x + 4, y - 22, 3, 4);
 
     ctx.fillStyle = "#111";
     ctx.fillRect(x - 3, y - 19, 2, 2);
     ctx.fillRect(x + 1, y - 19, 2, 2);
+
+    if (!active) {
+      ctx.font = "bold 10px monospace";
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#bcd7ff";
+      ctx.fillText("z z z", x + 10, y - 26 + Math.sin(now / 400) * 2);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function shade(hex, amt) {
+    const n = parseInt(hex.slice(1), 16);
+    let r = (n >> 16) + amt, g = ((n >> 8) & 0xff) + amt, b = (n & 0xff) + amt;
+    r = Math.max(0, Math.min(255, r)); g = Math.max(0, Math.min(255, g)); b = Math.max(0, Math.min(255, b));
+    return `rgb(${r},${g},${b})`;
   }
 
   function drawFloats(anim, x, y, now) {
@@ -374,18 +562,63 @@ const world = (() => {
     });
   }
 
+  function weatherOverlay(now) {
+    const w = latestState ? latestState.weather : "sunny";
+    if (w === "sunny") {
+      const grad = ctx.createRadialGradient(SIZE * 0.3, -40, 40, SIZE * 0.3, -40, SIZE);
+      grad.addColorStop(0, "rgba(255, 225, 150, 0.14)");
+      grad.addColorStop(1, "rgba(255, 225, 150, 0)");
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, SIZE, SIZE);
+      return;
+    }
+    if (w === "drought") {
+      ctx.fillStyle = "rgba(196, 140, 60, 0.16)";
+      ctx.fillRect(0, 0, SIZE, SIZE);
+      PARTICLES.forEach((p, i) => {
+        if (i % 3 !== 0) return;
+        const x = (p.seedX + now * 0.02) % SIZE;
+        const y = (p.seedY + Math.sin(now / 900 + i) * 20) % SIZE;
+        ctx.fillStyle = "rgba(214, 178, 120, 0.5)";
+        ctx.fillRect(x, y, 2, 2);
+      });
+      return;
+    }
+    // rainy or storm
+    const dark = w === "storm" ? 0.34 : 0.16;
+    ctx.fillStyle = `rgba(50, 65, 95, ${dark})`;
+    ctx.fillRect(0, 0, SIZE, SIZE);
+    PARTICLES.forEach((p) => {
+      const y = (p.seedY + now * p.speed) % SIZE;
+      ctx.strokeStyle = "rgba(200, 220, 255, 0.45)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(p.seedX, y);
+      ctx.lineTo(p.seedX - 3, y + 8);
+      ctx.stroke();
+    });
+    if (w === "storm" && (now % 5200) < 90) {
+      ctx.fillStyle = "rgba(255,255,255,0.25)";
+      ctx.fillRect(0, 0, SIZE, SIZE);
+    }
+  }
+
   function render(now) {
     ctx.clearRect(0, 0, SIZE, SIZE);
-    drawGrass();
+    drawGrass(now);
+    drawPaths();
+    drawProps();
     if (latestState) {
       drawMarket(latestState.market);
       latestState.agents.forEach((agent, i) => drawField(i, agent, now));
       latestState.agents.forEach((agent, i) => {
         const pos = villagerPos(i, now);
-        drawVillager(pos.x, pos.y, agent.color);
+        const active = isActive(agent);
+        drawVillager(pos.x, pos.y, agent.color, pos.moving, now, active);
         drawFloats(ensureAnim(i), pos.x, pos.y, now);
       });
     }
+    weatherOverlay(now);
     requestAnimationFrame(render);
   }
   requestAnimationFrame(render);
@@ -402,6 +635,7 @@ async function refreshState() {
   document.getElementById("playBtn").textContent = playing ? "⏸ Pause" : "▶ Play";
 
   world.feedState(state);
+  syncModelSelect(state);
 
   const ranked = [...state.agents].sort((a, b) => b.money - a.money);
   const lbBody = document.querySelector("#leaderboard tbody");
@@ -409,7 +643,7 @@ async function refreshState() {
     <tr>
       <td>${i + 1}</td>
       <td><span class="swatch" style="background:${a.color}"></span>${a.name}</td>
-      <td>${a.model}</td>
+      <td>${a.model}${a.model === state.active_model ? " ●" : ""}</td>
       <td>${fmtMoney(a.money)}</td>
       <td>${a.turns_taken}</td>
       <td>${a.parse_failures}</td>
@@ -420,6 +654,29 @@ async function refreshState() {
     <tr><td><span class="swatch" style="background:${CROP_COLORS[crop] || '#888'}"></span>${crop}</td><td>${fmtMoney(price)}</td></tr>
   `).join("");
 }
+
+function syncModelSelect(state) {
+  const sel = document.getElementById("modelSelect");
+  const models = state.available_models || [];
+  const optionsKey = models.join(",");
+  if (sel.dataset.optionsKey !== optionsKey) {
+    sel.innerHTML = models.map((m) => `<option value="${m}">${m}</option>`).join("");
+    sel.dataset.optionsKey = optionsKey;
+  }
+  activeModel = state.active_model;
+  if (!modelSelectDirty && sel.value !== activeModel) sel.value = activeModel;
+}
+
+document.getElementById("modelSelect").addEventListener("focus", () => { modelSelectDirty = true; });
+document.getElementById("modelSelect").addEventListener("blur", () => { modelSelectDirty = false; });
+document.getElementById("modelSelect").addEventListener("change", async (ev) => {
+  modelSelectDirty = false;
+  await api("/api/control", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "set_active", value: ev.target.value }),
+  });
+  refreshState();
+});
 
 let historyCache = {};
 async function refreshHistory() {
