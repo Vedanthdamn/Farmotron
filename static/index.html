@@ -56,29 +56,24 @@
   th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--panel-border); }
   th { color: var(--muted); font-weight: 600; font-size: 12px; }
   .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
-  .agents { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; }
-  .agent-card { background: var(--panel); border: 1px solid var(--panel-border); border-radius: 12px; padding: 12px; }
-  .agent-card .name { font-weight: 700; display: flex; align-items: center; margin-bottom: 4px; }
-  .agent-card .money { font-size: 20px; font-weight: 700; margin-bottom: 8px; }
-  .agent-card .meta { color: var(--muted); font-size: 11px; margin-bottom: 8px; }
-  .tile-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 3px; margin-bottom: 8px; }
-  .tile {
-    aspect-ratio: 1; border-radius: 4px; background: var(--tile-empty); border: 1px solid var(--tile-border);
-    position: relative;
+  .world-wrap { display: flex; justify-content: center; }
+  #world {
+    width: 100%; max-width: 720px; aspect-ratio: 1 / 1; display: block;
+    border-radius: 10px; border: 2px solid var(--panel-border);
+    image-rendering: pixelated; image-rendering: crisp-edges;
+    background: #4c9a3f;
   }
-  .tile.ready { box-shadow: 0 0 0 2px var(--accent) inset; }
-  .inv { font-size: 11px; color: var(--muted); line-height: 1.5; }
   #log { max-height: 340px; overflow-y: auto; font-size: 12px; }
   #log div { padding: 4px 0; border-bottom: 1px dashed var(--panel-border); }
   #log .day { color: var(--muted); margin-right: 6px; }
-  canvas { width: 100%; height: 220px; display: block; }
+  #chart { width: 100%; height: 220px; display: block; }
   .legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px; color: var(--muted); margin-top: 6px; }
   .legend span { display: flex; align-items: center; }
 </style>
 </head>
 <body>
   <h1>🌱 Farmotron</h1>
-  <div class="sub">Multiple local LLM agents farm a shared economy. Same species, different strategy — see who ends up richest.</div>
+  <div class="sub">Local LLM agents farm a shared world economy. Same rules, different model — see who ends up richest.</div>
 
   <div class="toolbar">
     <button id="playBtn">▶ Play</button>
@@ -89,15 +84,14 @@
   <div class="grid-layout">
     <div>
       <div class="panel">
+        <h2>World</h2>
+        <div class="world-wrap"><canvas id="world" width="720" height="720"></canvas></div>
+      </div>
+      <div class="panel">
         <h2>Leaderboard</h2>
         <table id="leaderboard"><thead>
           <tr><th>#</th><th>Agent</th><th>Model</th><th>Money</th><th>Turns</th><th>Parse fails</th></tr>
         </thead><tbody></tbody></table>
-      </div>
-      <div class="panel">
-        <h2>Money over time</h2>
-        <canvas id="chart" width="600" height="220"></canvas>
-        <div class="legend" id="legend"></div>
       </div>
       <div class="panel">
         <h2>Market prices</h2>
@@ -106,8 +100,9 @@
     </div>
     <div>
       <div class="panel">
-        <h2>Farms</h2>
-        <div class="agents" id="agents"></div>
+        <h2>Money over time</h2>
+        <canvas id="chart" width="600" height="220"></canvas>
+        <div class="legend" id="legend"></div>
       </div>
       <div class="panel">
         <h2>Activity log</h2>
@@ -130,6 +125,274 @@ async function api(path, opts) {
 
 function fmtMoney(v) { return "$" + Number(v).toFixed(2); }
 
+// ---------------------------------------------------------------------
+// Pixel-art world: a shared map with a home field per agent and a
+// marketplace in the middle. Purely a rendering layer on top of the same
+// game state used elsewhere on the page — no simulation logic lives here.
+// ---------------------------------------------------------------------
+const world = (() => {
+  const canvas = document.getElementById("world");
+  const ctx = canvas.getContext("2d");
+  ctx.imageSmoothingEnabled = false;
+
+  const SIZE = canvas.width; // 720, square canvas
+  const TILE = 26;
+  const COLS = 5, ROWS = 5;
+  const FIELD_W = TILE * COLS;
+  const FIELD_H = TILE * ROWS;
+  const MARGIN = 48;
+
+  const ORIGINS = [
+    { x: MARGIN, y: MARGIN + 20 },
+    { x: SIZE - MARGIN - FIELD_W, y: MARGIN + 20 },
+    { x: MARGIN, y: SIZE - MARGIN - FIELD_H },
+    { x: SIZE - MARGIN - FIELD_W, y: SIZE - MARGIN - FIELD_H },
+  ];
+
+  const MARKET = { x: SIZE / 2 - 70, y: SIZE / 2 - 60, w: 140, h: 110 };
+  const MARKET_STAND = { x: SIZE / 2, y: MARKET.y + MARKET.h + 34 };
+
+  const restSpot = (origin) => ({ x: origin.x + FIELD_W / 2, y: origin.y + FIELD_H + 30 });
+
+  // per-agent index -> { phase, phaseStart, floats: [] }
+  const anims = [];
+  function ensureAnim(i) {
+    if (!anims[i]) anims[i] = { phase: "idle", phaseStart: performance.now(), floats: [], hop: 0 };
+    return anims[i];
+  }
+
+  let latestState = null;
+  const seenLogKeys = new Set();
+
+  function feedState(state) {
+    latestState = state;
+    state.agents.forEach((_, i) => ensureAnim(i));
+  }
+
+  function feedLog(entries) {
+    if (!latestState) return;
+    // entries are newest-first; process oldest-first so animations queue sensibly
+    [...entries].reverse().forEach((e) => {
+      if (!e.agent) return;
+      const key = `${e.day}::${e.agent}::${e.text}`;
+      if (seenLogKeys.has(key)) return;
+      seenLogKeys.add(key);
+      const idx = latestState.agents.findIndex((a) => a.name === e.agent);
+      if (idx === -1) return;
+      const anim = ensureAnim(idx);
+      if (e.text.includes(" sold ")) {
+        const m = e.text.match(/for \$([\d.]+)/);
+        const amount = m ? m[1] : "";
+        if (anim.phase === "idle") {
+          anim.phase = "toMarket";
+          anim.phaseStart = performance.now();
+        }
+        anim.floats.push({ text: `+$${amount}`, born: performance.now() + 900, x: 0, y: 0 });
+      } else if (!e.text.includes("failed to respond") && !e.text.includes("none were valid")) {
+        anim.hop = performance.now();
+      }
+    });
+    if (seenLogKeys.size > 2000) seenLogKeys.clear(); // don't grow forever across a long run
+  }
+
+  function easeInOut(t) { return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2; }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+
+  function villagerPos(i, now) {
+    const origin = ORIGINS[i % ORIGINS.length];
+    const rest = restSpot(origin);
+    const anim = ensureAnim(i);
+    const bob = Math.sin(now / 260 + i) * 2.5;
+
+    if (anim.phase === "toMarket") {
+      const t = Math.min(1, (now - anim.phaseStart) / 700);
+      if (t >= 1) { anim.phase = "atMarket"; anim.phaseStart = now; }
+      const e = easeInOut(t);
+      return { x: lerp(rest.x, MARKET_STAND.x, e), y: lerp(rest.y, MARKET_STAND.y, e) - bob };
+    }
+    if (anim.phase === "atMarket") {
+      if (now - anim.phaseStart > 450) { anim.phase = "toHome"; anim.phaseStart = now; }
+      return { x: MARKET_STAND.x, y: MARKET_STAND.y - bob };
+    }
+    if (anim.phase === "toHome") {
+      const t = Math.min(1, (now - anim.phaseStart) / 700);
+      if (t >= 1) { anim.phase = "idle"; anim.phaseStart = now; }
+      const e = easeInOut(t);
+      return { x: lerp(MARKET_STAND.x, rest.x, e), y: lerp(MARKET_STAND.y, rest.y, e) - bob };
+    }
+    let hopY = 0;
+    if (now - anim.hop < 260) {
+      const t = (now - anim.hop) / 260;
+      hopY = Math.sin(t * Math.PI) * 6;
+    }
+    return { x: rest.x, y: rest.y - bob - hopY };
+  }
+
+  function drawGrass() {
+    const step = 40;
+    for (let y = 0; y < SIZE; y += step) {
+      for (let x = 0; x < SIZE; x += step) {
+        const alt = ((x / step + y / step) % 2) === 0;
+        ctx.fillStyle = alt ? "#5fae4c" : "#4c9a3f";
+        ctx.fillRect(x, y, step, step);
+      }
+    }
+  }
+
+  function drawHouse(x, y) {
+    // x,y = top-center of the house
+    const w = 46, bodyH = 26, roofH = 16;
+    const left = x - w / 2;
+    ctx.fillStyle = "#8b3a2b";
+    ctx.fillRect(left - 4, y, w + 8, roofH);
+    ctx.fillStyle = "#c98a4b";
+    ctx.fillRect(left, y + roofH, w, bodyH);
+    ctx.fillStyle = "#4a2c17";
+    ctx.fillRect(x - 5, y + roofH + bodyH - 16, 10, 16);
+    ctx.fillStyle = "#bfe8ff";
+    ctx.fillRect(left + 6, y + roofH + 5, 8, 8);
+    ctx.fillRect(left + w - 14, y + roofH + 5, 8, 8);
+    ctx.strokeStyle = "#2a1608";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(left, y + roofH, w, bodyH);
+  }
+
+  function drawCropCell(x, y, tile, now) {
+    ctx.fillStyle = tile.health < 40 && tile.crop ? "#4a3220" : "#5b3a24";
+    ctx.fillRect(x, y, TILE - 2, TILE - 2);
+    ctx.strokeStyle = "#3f2717";
+    ctx.strokeRect(x, y, TILE - 2, TILE - 2);
+    if (!tile.crop) return;
+
+    const ratio = tile.grow_days ? Math.min(1, tile.days_grown / tile.grow_days) : 1;
+    const size = 6 + ratio * 12;
+    const cx = x + (TILE - 2) / 2, cy = y + (TILE - 2) / 2;
+    ctx.fillStyle = CROP_COLORS[tile.crop] || "#8bc34a";
+    ctx.fillRect(cx - size / 2, cy - size / 2, size, size);
+    ctx.strokeStyle = "#22331a";
+    ctx.strokeRect(cx - size / 2, cy - size / 2, size, size);
+
+    if (tile.ready) {
+      const pulse = 0.5 + 0.5 * Math.sin(now / 180);
+      ctx.strokeStyle = `rgba(255, 230, 90, ${0.5 + pulse * 0.5})`;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x - 1, y - 1, TILE, TILE);
+      ctx.lineWidth = 1;
+    }
+  }
+
+  function drawField(i, agent, now) {
+    const origin = ORIGINS[i % ORIGINS.length];
+    drawHouse(origin.x + FIELD_W / 2, origin.y - 46);
+
+    ctx.fillStyle = "#3f2717";
+    ctx.fillRect(origin.x - 3, origin.y - 3, FIELD_W + 6, FIELD_H + 6);
+    agent.grid.forEach((tile, idx) => {
+      const cx = origin.x + (idx % COLS) * TILE;
+      const cy = origin.y + Math.floor(idx / COLS) * TILE;
+      drawCropCell(cx, cy, tile, now);
+    });
+
+    ctx.font = "bold 13px monospace";
+    ctx.textAlign = "center";
+    const labelY = origin.y - 52;
+    const label = `${agent.name} · $${Math.round(agent.money)}`;
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "rgba(0,0,0,0.6)";
+    ctx.strokeText(label, origin.x + FIELD_W / 2, labelY);
+    ctx.fillStyle = agent.color;
+    ctx.fillText(label, origin.x + FIELD_W / 2, labelY);
+  }
+
+  function drawMarket(prices) {
+    const { x, y, w, h } = MARKET;
+    ctx.fillStyle = "#8b5a2b";
+    ctx.fillRect(x, y + h * 0.4, w, h * 0.6);
+    ctx.strokeStyle = "#4a2c17";
+    ctx.strokeRect(x, y + h * 0.4, w, h * 0.6);
+    for (let sx = x; sx < x + w; sx += 16) {
+      ctx.fillStyle = ((sx - x) / 16) % 2 === 0 ? "#d94f4f" : "#f2f2f2";
+      ctx.fillRect(sx, y, 16, h * 0.4);
+    }
+    ctx.fillStyle = "#f5e6c8";
+    ctx.fillRect(x + w / 2 - 46, y + h * 0.4 + 8, 92, 40);
+    ctx.strokeStyle = "#8b5a2b";
+    ctx.strokeRect(x + w / 2 - 46, y + h * 0.4 + 8, 92, 40);
+
+    ctx.font = "bold 12px monospace";
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#3a2410";
+    ctx.fillText("MARKET", x + w / 2, y + h * 0.4 + 22);
+    ctx.font = "9px monospace";
+    const names = Object.keys(prices);
+    const cheapest3 = names.slice(0, 3).map((n) => `${n[0].toUpperCase()} $${Math.round(prices[n])}`).join(" ");
+    ctx.fillText(cheapest3, x + w / 2, y + h * 0.4 + 36);
+  }
+
+  function drawVillager(x, y, color) {
+    ctx.fillStyle = "rgba(0,0,0,0.25)";
+    ctx.beginPath();
+    ctx.ellipse(x, y + 16, 9, 3, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = "#2e2e2e";
+    ctx.fillRect(x - 6, y + 4, 5, 12);
+    ctx.fillRect(x + 1, y + 4, 5, 12);
+
+    ctx.fillStyle = color;
+    ctx.fillRect(x - 8, y - 12, 16, 18);
+    ctx.strokeStyle = "#111";
+    ctx.strokeRect(x - 8, y - 12, 16, 18);
+
+    ctx.fillStyle = "#f0c090";
+    ctx.fillRect(x - 6, y - 24, 12, 12);
+    ctx.strokeStyle = "#111";
+    ctx.strokeRect(x - 6, y - 24, 12, 12);
+
+    ctx.fillStyle = "#3a2a1a";
+    ctx.fillRect(x - 7, y - 26, 14, 5);
+
+    ctx.fillStyle = "#111";
+    ctx.fillRect(x - 3, y - 19, 2, 2);
+    ctx.fillRect(x + 1, y - 19, 2, 2);
+  }
+
+  function drawFloats(anim, x, y, now) {
+    anim.floats = anim.floats.filter((f) => now - f.born < 1100);
+    anim.floats.forEach((f) => {
+      const age = Math.max(0, now - f.born);
+      const t = Math.min(1, age / 1100);
+      ctx.globalAlpha = 1 - t;
+      ctx.font = "bold 12px monospace";
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#ffe65a";
+      ctx.strokeStyle = "rgba(0,0,0,0.6)";
+      ctx.lineWidth = 3;
+      ctx.strokeText(f.text, x, y - 28 - t * 20);
+      ctx.fillText(f.text, x, y - 28 - t * 20);
+      ctx.globalAlpha = 1;
+    });
+  }
+
+  function render(now) {
+    ctx.clearRect(0, 0, SIZE, SIZE);
+    drawGrass();
+    if (latestState) {
+      drawMarket(latestState.market);
+      latestState.agents.forEach((agent, i) => drawField(i, agent, now));
+      latestState.agents.forEach((agent, i) => {
+        const pos = villagerPos(i, now);
+        drawVillager(pos.x, pos.y, agent.color);
+        drawFloats(ensureAnim(i), pos.x, pos.y, now);
+      });
+    }
+    requestAnimationFrame(render);
+  }
+  requestAnimationFrame(render);
+
+  return { feedState, feedLog };
+})();
+
 async function refreshState() {
   const state = await api("/api/state");
   document.getElementById("dayNum").textContent = state.day;
@@ -137,6 +400,8 @@ async function refreshState() {
   document.getElementById("turnStatus").textContent = state.current_turn ? `${state.current_turn} is thinking…` : "";
   playing = state.playing;
   document.getElementById("playBtn").textContent = playing ? "⏸ Pause" : "▶ Play";
+
+  world.feedState(state);
 
   const ranked = [...state.agents].sort((a, b) => b.money - a.money);
   const lbBody = document.querySelector("#leaderboard tbody");
@@ -153,24 +418,6 @@ async function refreshState() {
   const marketBody = document.querySelector("#market tbody");
   marketBody.innerHTML = Object.entries(state.market).map(([crop, price]) => `
     <tr><td><span class="swatch" style="background:${CROP_COLORS[crop] || '#888'}"></span>${crop}</td><td>${fmtMoney(price)}</td></tr>
-  `).join("");
-
-  const agentsDiv = document.getElementById("agents");
-  agentsDiv.innerHTML = state.agents.map(a => `
-    <div class="agent-card">
-      <div class="name"><span class="swatch" style="background:${a.color}"></span>${a.name}</div>
-      <div class="money">${fmtMoney(a.money)}</div>
-      <div class="meta">${a.model}</div>
-      <div class="tile-grid">
-        ${a.grid.map(t => {
-          const bg = t.crop ? CROP_COLORS[t.crop] : null;
-          const opacity = t.crop ? Math.max(0.35, t.health / 100) : 1;
-          const style = bg ? `background:${bg};opacity:${opacity}` : "";
-          return `<div class="tile ${t.ready ? 'ready' : ''}" style="${style}" title="${t.crop ? t.crop + ' · health ' + t.health + ' · ' + t.days_grown + '/' + t.grow_days + ' days' + (t.ready ? ' · READY' : '') : 'empty'}"></div>`;
-        }).join("")}
-      </div>
-      <div class="inv">${Object.entries(a.inventory).map(([c, q]) => `${c}: ${q}`).join(" · ") || "no inventory"}</div>
-    </div>
   `).join("");
 }
 
@@ -198,15 +445,10 @@ function drawChart() {
   ctx.strokeStyle = "#8ea88c55";
   ctx.beginPath(); ctx.moveTo(pad, 5); ctx.lineTo(pad, h - pad); ctx.lineTo(w - 5, h - pad); ctx.stroke();
 
-  const colors = {};
-  document.querySelectorAll("#leaderboard tbody tr").forEach(() => {});
-  const legendEl = document.getElementById("legend");
-  const swatchMap = {};
-  document.querySelectorAll(".agent-card .name").forEach(() => {});
-
   fetch("/api/state").then(r => r.json()).then(state => {
-    state.agents.forEach(a => { colors[a.name] = a.color; });
-    legendEl.innerHTML = state.agents.map(a => `<span><span class="swatch" style="background:${a.color}"></span>${a.name}</span>`).join("");
+    const colors = {};
+    state.agents.forEach((a) => { colors[a.name] = a.color; });
+    document.getElementById("legend").innerHTML = state.agents.map(a => `<span><span class="swatch" style="background:${a.color}"></span>${a.name}</span>`).join("");
 
     names.forEach(name => {
       const pts = historyCache[name];
@@ -225,6 +467,7 @@ function drawChart() {
 
 async function refreshLog() {
   const log = await api("/api/log?limit=80");
+  world.feedLog(log);
   document.getElementById("log").innerHTML = log.map(e => `
     <div><span class="day">D${e.day}</span>${e.agent ? `<b>${e.agent}</b>: ` : ""}${e.text}</div>
   `).join("");
