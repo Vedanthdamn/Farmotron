@@ -27,10 +27,17 @@ pip install -r requirements.txt
 python3 server.py
 ```
 
-Then open http://127.0.0.1:8420 — hit **Play** to let the sim run automatically
-(one day per round, agents take turns sequentially so only one model needs to be
-loaded in memory at a time), or **Step 1 Day** to advance manually and watch each
-agent's decision land in the activity log.
+Then open http://127.0.0.1:8420. Use the **Active model** dropdown to pick which
+LLM agent actually plays — only that one takes turns each day, so only one model
+ever needs to be loaded into Ollama at a time. The other agents just sit at home
+(shown dimmed, "resting," in the world view) while their money stays frozen. Run
+one model for a stretch of days, then switch the dropdown to another and compare
+how far each one got. The scripted random-baseline agent always plays regardless
+of which model is active, since it doesn't cost an LLM call.
+
+Hit **Play** to let the sim run automatically (one day per round), or **Step 1
+Day** to advance manually and watch the active agent's decisions land in the
+activity log.
 
 ## Configuring agents
 
@@ -65,8 +72,6 @@ tag you've pulled with `ollama pull`, or give an agent its own custom
 
 ## Notes on running on 16GB RAM
 
-Turns are taken **sequentially, batched by model**, not concurrently — so with the
-default config only one `qwen3:8b` instance is ever loaded in Ollama at a time. If
-you assign different models to different agents, the engine still processes agents
-grouped by model to minimize how often Ollama has to swap models in and out of
-memory.
+Since only the active model's agent takes turns, only one model is ever loaded
+into Ollama at a time no matter how many agents are configured — switching the
+dropdown is the only thing that causes Ollama to swap models in and out of memory.
