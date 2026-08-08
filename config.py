@@ -3,6 +3,10 @@
 Edit AGENTS to change who competes. Every agent with a "model" field is
 driven by a local Ollama model; an agent with model=None is a scripted
 random-action baseline used as a control group.
+
+The three LLM agents below share the exact same strategy prompt on purpose —
+the point of this roster is to compare models head to head, so the model is
+the only thing that differs between them.
 """
 
 OLLAMA_HOST = "http://localhost:11434"
@@ -11,36 +15,31 @@ GRID_SIZE = 5  # 5x5 = 25 tiles per farm
 STARTING_MONEY = 100
 ROUND_PAUSE_SECONDS = 1.0  # pause between days while auto-playing
 
+SHARED_STRATEGY_PROMPT = (
+    "You are a farmer trying to end up with more money than the other farmers. "
+    "Balance growing cheap fast crops for steady cash against expensive slow crops "
+    "for bigger payouts, keep your crops watered so they don't die, and sell "
+    "produce when the price is decent rather than letting it sit in storage."
+)
+
 AGENTS = [
     {
-        "name": "Cautious Carl",
+        "name": "Qwen",
         "model": "qwen3:8b",
         "color": "#4f8ff7",
-        "personality": (
-            "You are a cautious, risk-averse farmer. You prefer cheap, fast-growing "
-            "crops, keep a cash reserve, water everything reliably, and rarely gamble "
-            "on expensive crops unless you have money to spare."
-        ),
+        "personality": SHARED_STRATEGY_PROMPT,
     },
     {
-        "name": "Aggressive Alice",
-        "model": "qwen3:8b",
+        "name": "Mistral",
+        "model": "mistral:7b-instruct",
         "color": "#f75f5f",
-        "personality": (
-            "You are an aggressive, high-risk farmer. You go big on the most expensive, "
-            "highest-payout crops even if it means spending nearly all your money, betting "
-            "on big harvests rather than playing it safe."
-        ),
+        "personality": SHARED_STRATEGY_PROMPT,
     },
     {
-        "name": "Greedy Greg",
-        "model": "qwen3:8b",
+        "name": "CodeLlama",
+        "model": "codellama:7b",
         "color": "#f7b84f",
-        "personality": (
-            "You are a greedy, sell-everything farmer obsessed with cash flow. You sell "
-            "produce the instant it's harvested rather than holding it, and you constantly "
-            "reinvest money into replanting every empty tile."
-        ),
+        "personality": SHARED_STRATEGY_PROMPT,
     },
     {
         "name": "Random Rick",

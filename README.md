@@ -42,11 +42,12 @@ Edit [config.py](config.py) — the `AGENTS` list. Each entry needs:
 - `personality` — a system-prompt paragraph describing that agent's strategy
 - `color` — hex color for the dashboard
 
-By default there are three `qwen3:8b` agents with different strategies (cautious,
-aggressive, greedy) plus one no-LLM random baseline, so you can see whether prompted
-strategy actually beats the model itself, and whether the model beats random play.
-To pit different models against each other instead, just change the `model` field
-on any agent to another tag you've pulled with `ollama pull`.
+By default there are three agents on three different models (`qwen3:8b`,
+`mistral:7b-instruct`, `codellama:7b`) all running the exact same strategy prompt,
+plus one no-LLM random baseline. Since the prompt is identical, any difference in
+how much money they end up with comes from the model itself. Swap in any other
+tag you've pulled with `ollama pull`, or give an agent its own custom
+`personality` if you'd rather compare strategies instead of models.
 
 ## How the sim works
 
